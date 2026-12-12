@@ -78,6 +78,10 @@
 		pinctrl-names = "default";
 	};
 
+	keymaster {
+		compatible = "qcom,qsee-keymaster";
+	};
+
 	barbet_battery {
 		compatible = "google,barbet-battery";
 		io-channels = <&pm7250b_adc 0x84>;
