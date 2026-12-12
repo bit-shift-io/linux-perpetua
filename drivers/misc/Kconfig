@@ -613,4 +613,16 @@ config FPC_QSEE
 	  world. Biometric commands and templates stay in the secure world;
 	  the user-facing interface is libfprint/fprintd.
 
+config QSEE_KEYMASTER
+	tristate "QSEECOM keymaster64 commands and RPMB listener"
+	depends on QCOM_SCM
+	help
+	  The normal world's side of the keymaster64 trusted application that
+	  the bootloader loads on phones such as the Pixel 5a, bound from the
+	  device tree. /dev/qsee_keymaster carries the Gatekeeper enroll and
+	  verify commands and hands out the wrapped key that checks the
+	  tokens; /dev/qsee_rpmb serves the RPMB listener (0x2000) through
+	  which keymaster64 keeps its store, for a userspace proxy to the UFS
+	  RPMB LUN.
+
 endmenu
