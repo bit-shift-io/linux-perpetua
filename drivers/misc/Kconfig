@@ -603,4 +603,26 @@ config TEE_FP
 	  Trusty. Biometric commands use the signed trusted application;
 	  this is not a complete fingerprint HAL.
 
+config FPC_QSEE
+	tristate "FPC1020 QSEECOM fingerprint platform control"
+	depends on OF && GPIOLIB && REGULATOR
+	depends on QCOM_SCM
+	help
+	  Load and drive an FPC1020 trusted application through QSEECOM, as
+	  /dev/fpc_qsee, for sensors whose SPI bus belongs to the secure
+	  world. Biometric commands and templates stay in the secure world;
+	  the user-facing interface is libfprint/fprintd.
+
+config QSEE_KEYMASTER
+	tristate "QSEECOM keymaster64 commands and RPMB listener"
+	depends on QCOM_SCM
+	help
+	  The normal world's side of the keymaster64 trusted application that
+	  the bootloader loads on phones such as the Pixel 5a, bound from the
+	  device tree. /dev/qsee_keymaster carries the Gatekeeper enroll and
+	  verify commands and hands out the wrapped key that checks the
+	  tokens; /dev/qsee_rpmb serves the RPMB listener (0x2000) through
+	  which keymaster64 keeps its store, for a userspace proxy to the UFS
+	  RPMB LUN.
+
 endmenu
