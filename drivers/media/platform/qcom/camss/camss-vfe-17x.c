@@ -426,10 +426,6 @@ static int vfe_enable(struct vfe_line *line)
 	struct vfe_device *vfe = to_vfe(line);
 	int ret;
 
-	ret = camss_cdm_pm_get(vfe->camss->cdm);
-	if (ret)
-		return ret;
-
 	mutex_lock(&vfe->stream_lock);
 
 	if (!vfe->stream_count)
@@ -460,8 +456,6 @@ error_get_output:
 	vfe->stream_count--;
 
 	mutex_unlock(&vfe->stream_lock);
-
-	camss_cdm_pm_put(vfe->camss->cdm);
 
 	return ret;
 }

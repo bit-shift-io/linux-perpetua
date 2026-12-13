@@ -1,0 +1,121 @@
+diff --git a/drivers/media/platform/qcom/camss/camss-cdm.c b/drivers/media/platform/qcom/camss/camss-cdm.c
+index a0c8b74b2553..ca7c0885a52d 100644
+--- a/drivers/media/platform/qcom/camss/camss-cdm.c
++++ b/drivers/media/platform/qcom/camss/camss-cdm.c
+@@ -311,6 +311,7 @@ static int camss_cdm_probe(struct platform_device *pdev)
+ 				  cdm->ring, cdm->ring_dma);
+ 		return ret;
+ 	}
++	pm_runtime_resume_and_get(dev); pm_runtime_put_sync(dev); /* TEST */
+ 
+ 	dev_dbg(dev, "CDM ready\n");
+ 	return 0;
+@@ -346,27 +347,6 @@ static struct platform_driver camss_cdm_driver = {
+ };
+ module_platform_driver(camss_cdm_driver);
+ 
+-/*
+- * Hold the CDM (clocks and power domain) while CAMSS streams.
+- */
+-int camss_cdm_pm_get(struct camss_cdm *cdm)
+-{
+-	if (!cdm)
+-		return 0;
+-
+-	return pm_runtime_resume_and_get(cdm->dev);
+-}
+-EXPORT_SYMBOL_GPL(camss_cdm_pm_get);
+-
+-void camss_cdm_pm_put(struct camss_cdm *cdm)
+-{
+-	if (!cdm)
+-		return;
+-
+-	pm_runtime_put_sync(cdm->dev);
+-}
+-EXPORT_SYMBOL_GPL(camss_cdm_pm_put);
+-
+ /*
+  * Find the CDM referenced by the CAMSS node's "qcom,cdm" phandle.
+  */
+@@ -389,6 +369,18 @@ struct camss_cdm *camss_cdm_get(struct device *camss_dev)
+ 		return ERR_PTR(-EPROBE_DEFER);
+ 	}
+ 
++	/*
++	 * The CDM has to be clocked before any CAMSS block starts: a CDM
++	 * that comes up after the VFE leaves the VFE ignoring its
++	 * reg-update commits. Let runtime PM resume it with CAMSS, and
++	 * suspend it with CAMSS when nothing streams.
++	 */
++	if (!device_link_add(camss_dev, &pdev->dev,
++			     DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_CONSUMER)) {
++		put_device(&pdev->dev);
++		return ERR_PTR(-EINVAL);
++	}
++
+ 	put_device(&pdev->dev);
+ 	return platform_get_drvdata(pdev);
+ }
+diff --git a/drivers/media/platform/qcom/camss/camss-cdm.h b/drivers/media/platform/qcom/camss/camss-cdm.h
+index 3db98574e11d..d23eaab9aca8 100644
+--- a/drivers/media/platform/qcom/camss/camss-cdm.h
++++ b/drivers/media/platform/qcom/camss/camss-cdm.h
+@@ -27,12 +27,6 @@ struct camss_cdm;
+ int camss_cdm_write(struct camss_cdm *cdm, u32 base, const u32 *pairs,
+ 		    unsigned int npairs, u32 commit_reg, u32 commit_val);
+ 
+-/*
+- * Hold the CDM clocks and power domain while CAMSS streams.
+- */
+-int camss_cdm_pm_get(struct camss_cdm *cdm);
+-void camss_cdm_pm_put(struct camss_cdm *cdm);
+-
+ struct camss_cdm *camss_cdm_get(struct device *camss_dev);
+ 
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/platform/qcom/camss/camss-vfe-17x.c
+index 04ce24fa63f8..ac859da70815 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe-17x.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-17x.c
+@@ -426,10 +426,6 @@ static int vfe_enable(struct vfe_line *line)
+ 	struct vfe_device *vfe = to_vfe(line);
+ 	int ret;
+ 
+-	ret = camss_cdm_pm_get(vfe->camss->cdm);
+-	if (ret)
+-		return ret;
+-
+ 	mutex_lock(&vfe->stream_lock);
+ 
+ 	if (!vfe->stream_count)
+@@ -461,8 +457,6 @@ static int vfe_enable(struct vfe_line *line)
+ 
+ 	mutex_unlock(&vfe->stream_lock);
+ 
+-	camss_cdm_pm_put(vfe->camss->cdm);
+-
+ 	return ret;
+ }
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index b883a3ec468b..e264f94daadb 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -22,7 +22,6 @@
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-subdev.h>
+ 
+-#include "camss-cdm.h"
+ #include "camss-vfe.h"
+ #include "camss.h"
+ 
+@@ -848,8 +847,6 @@ int vfe_disable(struct vfe_line *line)
+ 
+ 	vfe_put_output(line);
+ 
+-	camss_cdm_pm_put(vfe->camss->cdm);
+-
+ 	mutex_lock(&vfe->stream_lock);
+ 
+ 	if (--vfe->stream_count == 0)

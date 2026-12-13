@@ -27,12 +27,6 @@ struct camss_cdm;
 int camss_cdm_write(struct camss_cdm *cdm, u32 base, const u32 *pairs,
 		    unsigned int npairs, u32 commit_reg, u32 commit_val);
 
-/*
- * Hold the CDM clocks and power domain while CAMSS streams.
- */
-int camss_cdm_pm_get(struct camss_cdm *cdm);
-void camss_cdm_pm_put(struct camss_cdm *cdm);
-
 struct camss_cdm *camss_cdm_get(struct device *camss_dev);
 
 

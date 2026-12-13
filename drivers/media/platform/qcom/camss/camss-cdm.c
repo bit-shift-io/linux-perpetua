@@ -347,27 +347,6 @@ static struct platform_driver camss_cdm_driver = {
 module_platform_driver(camss_cdm_driver);
 
 /*
- * Hold the CDM (clocks and power domain) while CAMSS streams.
- */
-int camss_cdm_pm_get(struct camss_cdm *cdm)
-{
-	if (!cdm)
-		return 0;
-
-	return pm_runtime_resume_and_get(cdm->dev);
-}
-EXPORT_SYMBOL_GPL(camss_cdm_pm_get);
-
-void camss_cdm_pm_put(struct camss_cdm *cdm)
-{
-	if (!cdm)
-		return;
-
-	pm_runtime_put_sync(cdm->dev);
-}
-EXPORT_SYMBOL_GPL(camss_cdm_pm_put);
-
-/*
  * Find the CDM referenced by the CAMSS node's "qcom,cdm" phandle.
  */
 struct camss_cdm *camss_cdm_get(struct device *camss_dev)
@@ -387,6 +366,18 @@ struct camss_cdm *camss_cdm_get(struct device *camss_dev)
 	if (!pdev->dev.driver) {
 		put_device(&pdev->dev);
 		return ERR_PTR(-EPROBE_DEFER);
+	}
+
+	/*
+	 * The CDM has to be clocked before any CAMSS block starts: a CDM
+	 * that comes up after the VFE leaves the VFE ignoring its
+	 * reg-update commits. Let runtime PM resume it with CAMSS, and
+	 * suspend it with CAMSS when nothing streams.
+	 */
+	if (!device_link_add(camss_dev, &pdev->dev,
+			     DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_CONSUMER)) {
+		put_device(&pdev->dev);
+		return ERR_PTR(-EINVAL);
 	}
 
 	put_device(&pdev->dev);

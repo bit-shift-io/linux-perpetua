@@ -1,0 +1,641 @@
+diff --git a/drivers/media/platform/qcom/camss/camss-cdm.c b/drivers/media/platform/qcom/camss/camss-cdm.c
+index 339a15217d49..a0c8b74b2553 100644
+--- a/drivers/media/platform/qcom/camss/camss-cdm.c
++++ b/drivers/media/platform/qcom/camss/camss-cdm.c
+@@ -58,6 +58,14 @@ struct camss_cdm {
+ 	spinlock_t lock;
+ 	unsigned int slot;
+ 	u8 tag;
++
++	/*
++	 * Ring buffer slots whose block has been submitted but whose
++	 * completion has not been observed yet, oldest first.
++	 */
++	u8 pending[CDM_NUM_SLOTS];
++	u8 pending_head;
++	u8 pending_cnt;
+ };
+ 
+ static void camss_cdm_kick(struct camss_cdm *cdm, u32 *cmd, u32 len)
+@@ -74,14 +82,66 @@ static void camss_cdm_kick(struct camss_cdm *cdm, u32 *cmd, u32 len)
+ 	       cdm->base + CDM_BL_FIFO_LEN);
+ 	writel(1, cdm->base + CDM_BL_FIFO_STORE);
+ 	cdm->tag++;
++
++	cdm->pending[(cdm->pending_head + cdm->pending_cnt) %
++		     CDM_NUM_SLOTS] = cdm->slot;
++	cdm->pending_cnt++;
++}
++
++static bool camss_cdm_slot_pending(const struct camss_cdm *cdm,
++				   unsigned int slot)
++{
++	unsigned int i;
++
++	for (i = 0; i < cdm->pending_cnt; i++)
++		if (cdm->pending[(cdm->pending_head + i) % CDM_NUM_SLOTS] ==
++		    slot)
++			return true;
++
++	return false;
++}
++
++/*
++ * Wait until the block that occupies @slot has been fetched, so the
++ * slot can be rewritten. The CDM executes blocks in order, so the
++ * block in @slot cannot complete before every older pending block;
++ * retire one pending block per block-done observation until @slot's
++ * own block is observed done.
++ */
++static int camss_cdm_wait_slot(struct camss_cdm *cdm, unsigned int slot)
++{
++	u32 status;
++	bool done;
++	int ret;
++
++	if (!camss_cdm_slot_pending(cdm, slot))
++		return 0;
++
++	do {
++		ret = readl_poll_timeout_atomic(cdm->base + CDM_IRQ_STATUS,
++						status,
++						status & CDM_IRQ_BL_DONE,
++						1, 100000);
++		if (ret)
++			return ret;
++
++		writel(status & CDM_IRQ_BL_DONE, cdm->base + CDM_IRQ_CLEAR);
++
++		done = cdm->pending[cdm->pending_head] == slot;
++		cdm->pending_head = (cdm->pending_head + 1) % CDM_NUM_SLOTS;
++		cdm->pending_cnt--;
++	} while (!done);
++
++	return 0;
+ }
+ 
+ int camss_cdm_write(struct camss_cdm *cdm, u32 base, const u32 *pairs,
+-		    unsigned int npairs, bool reg_update)
++		    unsigned int npairs, u32 commit_reg, u32 commit_val)
+ {
+ 	unsigned long flags;
+ 	u32 *cmd;
+ 	unsigned int i;
++	int ret = 0;
+ 
+ 	if (!cdm)
+ 		return -ENODEV;
+@@ -89,11 +149,19 @@ int camss_cdm_write(struct camss_cdm *cdm, u32 base, const u32 *pairs,
+ 	spin_lock_irqsave(&cdm->lock, flags);
+ 
+ 	/* The change-base must be committed as its own BL. */
++	ret = camss_cdm_wait_slot(cdm, cdm->slot);
++	if (ret)
++		goto unlock;
++
+ 	cmd = (u32 *)((u8 *)cdm->ring + cdm->slot * CDM_SLOT_SIZE);
+ 	*cmd = (CDM_CMD_CHANGE_BASE << 24) | (base & 0xffffff);
+ 	camss_cdm_kick(cdm, cmd, 4);
+ 	cdm->slot = (cdm->slot + 1) % CDM_NUM_SLOTS;
+ 
++	ret = camss_cdm_wait_slot(cdm, cdm->slot);
++	if (ret)
++		goto unlock;
++
+ 	cmd = (u32 *)((u8 *)cdm->ring + cdm->slot * CDM_SLOT_SIZE);
+ 	{
+ 		u32 *start = cmd;
+@@ -103,20 +171,26 @@ int camss_cdm_write(struct camss_cdm *cdm, u32 base, const u32 *pairs,
+ 		*cmd++ = pairs[2 * i] & 0xffffff;
+ 		*cmd++ = pairs[2 * i + 1];
+ 	}
+-	if (reg_update) {
+-		/* VFE_REG_UPDATE_CMD: RDI0 update. */
++	if (commit_reg) {
++		/*
++		 * The commit must be its own command: the VFE latches the
++		 * shadowed register writes when it executes this command, and
++		 * a commit inside the pair list above races the writes.
++		 */
+ 		*cmd++ = (CDM_CMD_REG_RANDOM << 24) | 1;
+-		*cmd++ = 0x4ac;
+-		*cmd++ = 0x2;
++		*cmd++ = commit_reg & 0xffffff;
++		*cmd++ = commit_val;
+ 	}
+ 	camss_cdm_kick(cdm, start, (u32)((u8 *)cmd - (u8 *)start));
+ 	}
+ 	cdm->slot = (cdm->slot + 1) % CDM_NUM_SLOTS;
+ 
++unlock:
+ 	spin_unlock_irqrestore(&cdm->lock, flags);
+ 
+-	return 0;
++	return ret;
+ }
++EXPORT_SYMBOL_GPL(camss_cdm_write);
+ 
+ static int camss_cdm_reset(struct camss_cdm *cdm)
+ {
+@@ -138,6 +212,43 @@ static int camss_cdm_reset(struct camss_cdm *cdm)
+ 	writel(0, cdm->base + CDM_IRQ_MASK);
+ 	writel(CDM_CORE_EN_BIT, cdm->base + CDM_CORE_EN);
+ 
++	/*
++	 * The reset discards every queued block, so forget the software
++	 * ring state too. Otherwise the first write of the next stream
++	 * would wait for a block-done status the reset has wiped.
++	 */
++	cdm->slot = 0;
++	cdm->tag = 0;
++	cdm->pending_head = 0;
++	cdm->pending_cnt = 0;
++
++	return 0;
++}
++
++static int __maybe_unused camss_cdm_runtime_resume(struct device *dev)
++{
++	struct camss_cdm *cdm = dev_get_drvdata(dev);
++	int ret;
++
++	ret = clk_bulk_prepare_enable(ARRAY_SIZE(cdm->clks), cdm->clks);
++	if (ret)
++		return ret;
++
++	ret = camss_cdm_reset(cdm);
++	if (ret) {
++		clk_bulk_disable_unprepare(ARRAY_SIZE(cdm->clks), cdm->clks);
++		return ret;
++	}
++
++	return 0;
++}
++
++static int __maybe_unused camss_cdm_runtime_suspend(struct device *dev)
++{
++	struct camss_cdm *cdm = dev_get_drvdata(dev);
++
++	clk_bulk_disable_unprepare(ARRAY_SIZE(cdm->clks), cdm->clks);
++
+ 	return 0;
+ }
+ 
+@@ -167,55 +278,42 @@ static int camss_cdm_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to get clocks\n");
+ 
+-	ret = clk_bulk_prepare_enable(ARRAY_SIZE(cdm->clks), cdm->clks);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to enable clocks\n");
+-
+-	ret = devm_pm_runtime_enable(dev);
+-	if (ret)
+-		goto err_clocks;
+-
+-	ret = pm_runtime_resume_and_get(dev);
+-	if (ret)
+-		goto err_clocks;
+-
+ 	spin_lock_init(&cdm->lock);
+ 
++	/*
++	 * The CDM BL base register carries only the low 24 bits of the
++	 * command ring address. A 32-bit mask lets the allocator return
++	 * something like 0xfffffa00, whose top bits are dropped and the
++	 * CDM then fetches garbage instead of the command block.
++	 */
+ 	ret = dma_set_mask_and_coherent(dev, 0xffffff);
+ 	if (ret)
+-		goto err_pm;
++		return ret;
+ 
+ 	cdm->ring = dma_alloc_coherent(dev, CDM_SLOT_SIZE * CDM_NUM_SLOTS,
+ 				       &cdm->ring_dma, GFP_KERNEL);
+-	if (!cdm->ring) {
+-		ret = -ENOMEM;
+-		goto err_pm;
+-	}
++	if (!cdm->ring)
++		return -ENOMEM;
+ 
+ 	if (upper_32_bits(cdm->ring_dma)) {
+ 		dev_err(dev, "CDM command ring above 4G: %pad\n",
+ 			&cdm->ring_dma);
+-		ret = -ERANGE;
+-		goto err_free;
++		dma_free_coherent(dev, CDM_SLOT_SIZE * CDM_NUM_SLOTS,
++				  cdm->ring, cdm->ring_dma);
++		return -ERANGE;
+ 	}
+ 
+-	ret = camss_cdm_reset(cdm);
+-	if (ret)
+-		goto err_free;
+-
+ 	platform_set_drvdata(pdev, cdm);
+ 
++	ret = devm_pm_runtime_enable(dev);
++	if (ret) {
++		dma_free_coherent(dev, CDM_SLOT_SIZE * CDM_NUM_SLOTS,
++				  cdm->ring, cdm->ring_dma);
++		return ret;
++	}
++
+ 	dev_dbg(dev, "CDM ready\n");
+ 	return 0;
+-
+-err_free:
+-	dma_free_coherent(dev, CDM_SLOT_SIZE * CDM_NUM_SLOTS, cdm->ring,
+-			  cdm->ring_dma);
+-err_pm:
+-	pm_runtime_put_sync(dev);
+-err_clocks:
+-	clk_bulk_disable_unprepare(ARRAY_SIZE(cdm->clks), cdm->clks);
+-	return ret;
+ }
+ 
+ static void camss_cdm_remove(struct platform_device *pdev)
+@@ -224,8 +322,6 @@ static void camss_cdm_remove(struct platform_device *pdev)
+ 
+ 	dma_free_coherent(cdm->dev, CDM_SLOT_SIZE * CDM_NUM_SLOTS, cdm->ring,
+ 			  cdm->ring_dma);
+-	pm_runtime_put_sync(cdm->dev);
+-	clk_bulk_disable_unprepare(ARRAY_SIZE(cdm->clks), cdm->clks);
+ }
+ 
+ static const struct of_device_id camss_cdm_dt_match[] = {
+@@ -234,16 +330,43 @@ static const struct of_device_id camss_cdm_dt_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, camss_cdm_dt_match);
+ 
++static const struct dev_pm_ops camss_cdm_pm_ops = {
++	SET_RUNTIME_PM_OPS(camss_cdm_runtime_suspend, camss_cdm_runtime_resume,
++			   NULL)
++};
++
+ static struct platform_driver camss_cdm_driver = {
+ 	.probe = camss_cdm_probe,
+ 	.remove = camss_cdm_remove,
+ 	.driver = {
+ 		.name = "camss-cdm",
+ 		.of_match_table = camss_cdm_dt_match,
++		.pm = pm_ptr(&camss_cdm_pm_ops),
+ 	},
+ };
+ module_platform_driver(camss_cdm_driver);
+ 
++/*
++ * Hold the CDM (clocks and power domain) while CAMSS streams.
++ */
++int camss_cdm_pm_get(struct camss_cdm *cdm)
++{
++	if (!cdm)
++		return 0;
++
++	return pm_runtime_resume_and_get(cdm->dev);
++}
++EXPORT_SYMBOL_GPL(camss_cdm_pm_get);
++
++void camss_cdm_pm_put(struct camss_cdm *cdm)
++{
++	if (!cdm)
++		return;
++
++	pm_runtime_put_sync(cdm->dev);
++}
++EXPORT_SYMBOL_GPL(camss_cdm_pm_put);
++
+ /*
+  * Find the CDM referenced by the CAMSS node's "qcom,cdm" phandle.
+  */
+@@ -269,6 +392,7 @@ struct camss_cdm *camss_cdm_get(struct device *camss_dev)
+ 	put_device(&pdev->dev);
+ 	return platform_get_drvdata(pdev);
+ }
++EXPORT_SYMBOL_GPL(camss_cdm_get);
+ 
+ MODULE_DESCRIPTION("Qualcomm CPAS CDM driver for SM7250 CAMSS");
+ MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/qcom/camss/camss-cdm.h b/drivers/media/platform/qcom/camss/camss-cdm.h
+index 17d364430a96..3db98574e11d 100644
+--- a/drivers/media/platform/qcom/camss/camss-cdm.h
++++ b/drivers/media/platform/qcom/camss/camss-cdm.h
+@@ -13,14 +13,25 @@ struct camss_cdm;
+ /*
+  * Submit a register write block to the CDM. @base is the 24-bit camera-block
+  * offset of the target register range (e.g. 0xaf000 for VFE0), @pairs is an
+- * array of register-offset/value pairs relative to that base. If @reg_update
+- * is true, a write of VFE_REG_UPDATE_CMD = 0x2 is appended to the block.
++ * array of register-offset/value pairs relative to that base.
++ *
++ * If @commit_reg is non-zero, a second register-write command follows the
++ * pairs in the same block and writes @commit_val to @commit_reg. The VFE
++ * shadow registers (including the write-master image address) are latched by
++ * this commit, so it must be a command of its own: a commit placed in the
++ * same pair list runs before the address write has landed.
+  *
+  * The submission is asynchronous; the CDM executes queued blocks in order.
+  * Returns 0 on success.
+  */
+ int camss_cdm_write(struct camss_cdm *cdm, u32 base, const u32 *pairs,
+-		    unsigned int npairs, bool reg_update);
++		    unsigned int npairs, u32 commit_reg, u32 commit_val);
++
++/*
++ * Hold the CDM clocks and power domain while CAMSS streams.
++ */
++int camss_cdm_pm_get(struct camss_cdm *cdm);
++void camss_cdm_pm_put(struct camss_cdm *cdm);
+ 
+ struct camss_cdm *camss_cdm_get(struct device *camss_dev);
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe-17x.c b/drivers/media/platform/qcom/camss/camss-vfe-17x.c
+index 8475917b6457..ac859da70815 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe-17x.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-17x.c
+@@ -184,10 +184,6 @@ static inline void vfe_reg_set(struct vfe_device *vfe, u32 reg, u32 set_bits)
+ 
+ static void vfe_global_reset(struct vfe_device *vfe)
+ {
+-	/*
+-	 * Lito's VFE 1.7 reset value is 0x3f9f: PM (bit 5) and BUS_MISR
+-	 * (bit 6) are deliberately not reset, unlike the generic mask.
+-	 */
+ 	u32 reset_bits = GLOBAL_RESET_CMD_CORE		|
+ 			 GLOBAL_RESET_CMD_CAMIF		|
+ 			 GLOBAL_RESET_CMD_BUS		|
+@@ -201,6 +197,11 @@ static void vfe_global_reset(struct vfe_device *vfe)
+ 			 GLOBAL_RESET_CMD_RDI2		|
+ 			 GLOBAL_RESET_CMD_RDI3;
+ 
++	/* Lito's VFE 1.7 reset value is 0x3f9f: PM (bit 5) and BUS_MISR
++	 * (bit 6) are deliberately not reset, unlike the generic mask.
++	 */
++	reset_bits &= ~vfe->res->global_reset_keep;
++
+ 	writel_relaxed(BIT(31), vfe->base + VFE_IRQ_MASK_0);
+ 
+ 	/* Make sure IRQ mask has been written before resetting */
+@@ -209,25 +210,8 @@ static void vfe_global_reset(struct vfe_device *vfe)
+ 	writel_relaxed(reset_bits, vfe->base + VFE_GLOBAL_RESET_CMD);
+ }
+ 
+-static void vfe_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id);
+-
+-static u32 vfe_cam_base(const struct vfe_device *vfe)
+-{
+-	switch (vfe->id) {
+-	case 0:
+-		return 0xaf000;
+-	case 1:
+-		return 0xb6000;
+-	default:
+-		return 0xc4000;
+-	}
+-}
+-
+ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
+ {
+-	struct v4l2_pix_format_mplane *pix =
+-		&line->video_out.active_fmt.fmt.pix_mp;
+-	struct camss_buffer *first;
+ 	u32 val;
+ 
+ 	/*Set Debug Registers*/
+@@ -264,34 +248,15 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
+ 	writel_relaxed(val, vfe->base + VFE_BUS_WM_STRIDE(wm));
+ 
+ 	/*
+-	 * Program and commit the first queued buffer before enabling the
+-	 * write master. The lito VFE starts fetching as soon as the WM is
+-	 * enabled, so enabling it with the reset address (0) causes an
+-	 * SMMU fault on the first frame.
++	 * With a CDM, vfe_wm_update() programs the image address and enables
++	 * the write master in the same block. Enabling it here would start a
++	 * fetch from the reset address 0 and fault the SMMU.
+ 	 */
+ 	if (!vfe->camss->cdm) {
+-		first = list_first_entry_or_null(&line->output.pending_bufs,
+-						 struct camss_buffer, queue);
+-		if (first) {
+-			writel_relaxed(first->addr[0],
+-				       vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
+-			writel_relaxed(0, vfe->base +
+-				       VFE_BUS_WM_IMAGE_ADDR_OFFSET(wm));
+-			writel_relaxed(pix->plane_fmt[0].bytesperline *
+-				       pix->height,
+-				       vfe->base + VFE_BUS_WM_FRAME_INC(wm));
+-			/* Order the address writes before the update. */
+-			wmb();
+-			vfe_reg_update(vfe, line->id);
+-			/* Order the update before enabling the write master. */
+-			wmb();
+-		}
+-
+-		writel_relaxed((1 << WM_CFG_EN) |
+-			       (MODE_MIPI_RAW << WM_CFG_MODE),
+-			       vfe->base + VFE_BUS_WM_CFG(wm));
++		val = 1 << WM_CFG_EN |
++		      MODE_MIPI_RAW << WM_CFG_MODE;
++		writel_relaxed(val, vfe->base + VFE_BUS_WM_CFG(wm));
+ 	}
+-	/* With a CDM, vfe_wm_update() programs address, enable and update. */
+ }
+ 
+ static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
+@@ -316,28 +281,21 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
+ 			(1 << WM_CFG_EN) | (MODE_MIPI_RAW << WM_CFG_MODE),
+ 		};
+ 
+-		camss_cdm_write(vfe->camss->cdm, vfe_cam_base(vfe),
+-				pairs, ARRAY_SIZE(pairs) / 2, true);
++		camss_cdm_write(vfe->camss->cdm, vfe->res->cdm_base,
++				pairs, ARRAY_SIZE(pairs) / 2,
++				VFE_REG_UPDATE_CMD, REG_UPDATE_RDI(line->id));
+ 		return;
+ 	}
+ 
+ 	writel_relaxed(addr, vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
+-	writel_relaxed(0, vfe->base + VFE_BUS_WM_IMAGE_ADDR_OFFSET(wm));
+ 	writel_relaxed(stride * pix->height, vfe->base + VFE_BUS_WM_FRAME_INC(wm));
+-
+-	/* Order the address writes before enabling the write master. */
+-	wmb();
+-	writel_relaxed((1 << WM_CFG_EN) | (MODE_MIPI_RAW << WM_CFG_MODE),
+-		       vfe->base + VFE_BUS_WM_CFG(wm));
+ }
+ 
+ static void vfe_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
+ {
+-	if (vfe->camss->cdm) {
+-		/* The CDM block ends with the RDI0 reg-update write. */
+-		vfe->reg_update |= REG_UPDATE_RDI(line_id);
++	if (vfe->camss->cdm)
++		/* The CDM block ends with the line's own reg-update write. */
+ 		return;
+-	}
+ 
+ 	vfe->reg_update |= REG_UPDATE_RDI(line_id);
+ 
+@@ -439,9 +397,8 @@ static irqreturn_t vfe_isr(int irq, void *dev)
+ 			vfe->isr_ops.comp_done(vfe, i);
+ 
+ 	for (wm = 0; wm < MSM_VFE_IMAGE_MASTERS_NUM; wm++)
+-		if (status0 & BIT(9))
+-			if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm))
+-				vfe->isr_ops.wm_done(vfe, wm);
++		if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm))
++			vfe->isr_ops.wm_done(vfe, wm);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -458,45 +415,6 @@ static int vfe_halt(struct vfe_device *vfe)
+ 	return 0;
+ }
+ 
+-static int vfe_get_output(struct vfe_line *line)
+-{
+-	struct vfe_device *vfe = to_vfe(line);
+-	struct vfe_output *output;
+-	unsigned long flags;
+-	int wm_idx;
+-
+-	spin_lock_irqsave(&vfe->output_lock, flags);
+-
+-	output = &line->output;
+-	if (output->state > VFE_OUTPUT_RESERVED) {
+-		dev_err(vfe->camss->dev, "Output is running\n");
+-		goto error;
+-	}
+-
+-	output->wm_num = 1;
+-
+-	wm_idx = vfe_reserve_wm(vfe, line->id);
+-	if (wm_idx < 0) {
+-		dev_err(vfe->camss->dev, "Can not reserve wm\n");
+-		goto error_get_wm;
+-	}
+-	output->wm_idx[0] = wm_idx;
+-
+-	output->drop_update_idx = 0;
+-
+-	spin_unlock_irqrestore(&vfe->output_lock, flags);
+-
+-	return 0;
+-
+-error_get_wm:
+-	vfe_release_wm(vfe, output->wm_idx[0]);
+-	output->state = VFE_OUTPUT_OFF;
+-error:
+-	spin_unlock_irqrestore(&vfe->output_lock, flags);
+-
+-	return -EINVAL;
+-}
+-
+ /*
+  * vfe_enable - Enable streaming on VFE line
+  * @line: VFE line
+@@ -517,7 +435,7 @@ static int vfe_enable(struct vfe_line *line)
+ 
+ 	mutex_unlock(&vfe->stream_lock);
+ 
+-	ret = vfe_get_output(line);
++	ret = vfe_get_output_v2(line);
+ 	if (ret < 0)
+ 		goto error_get_output;
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index fb040dac5df4..66c37f9fff1f 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -22,6 +22,7 @@
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-subdev.h>
+ 
++#include "camss-cdm.h"
+ #include "camss-vfe.h"
+ #include "camss.h"
+ 
+@@ -818,7 +819,7 @@ int vfe_put_output(struct vfe_line *line)
+ 	return 0;
+ }
+ 
+-static int vfe_disable_output(struct vfe_line *line)
++static void vfe_disable_output(struct vfe_line *line)
+ {
+ 	struct vfe_device *vfe = to_vfe(line);
+ 	struct vfe_output *output = &line->output;
+@@ -830,8 +831,6 @@ static int vfe_disable_output(struct vfe_line *line)
+ 		vfe->res->hw_ops->vfe_wm_stop(vfe, output->wm_idx[i]);
+ 	output->gen2.active_num = 0;
+ 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+-
+-	return vfe_reset(vfe);
+ }
+ 
+ /*
+@@ -843,21 +842,19 @@ static int vfe_disable_output(struct vfe_line *line)
+ int vfe_disable(struct vfe_line *line)
+ {
+ 	struct vfe_device *vfe = to_vfe(line);
+-	int ret;
++	int ret = 0;
+ 
+-	ret = vfe_disable_output(line);
+-	if (ret)
+-		goto error;
++	vfe_disable_output(line);
+ 
+ 	vfe_put_output(line);
+ 
+ 	mutex_lock(&vfe->stream_lock);
+ 
+-	vfe->stream_count--;
++	if (--vfe->stream_count == 0)
++		ret = vfe_reset(vfe);
+ 
+ 	mutex_unlock(&vfe->stream_lock);
+ 
+-error:
+ 	return ret;
+ }
+ 
+@@ -1099,10 +1096,18 @@ int vfe_get(struct vfe_device *vfe)
+ 	mutex_lock(&vfe->power_lock);
+ 
+ 	if (vfe->power_count == 0) {
+-		ret = vfe->res->hw_ops->pm_domain_on(vfe);
++		/*
++		 * The CDM must be up before the VFE: a CDM started after the
++		 * VFE's reset leaves the VFE ignoring its reg-update commits.
++		 */
++		ret = camss_cdm_pm_get(vfe->camss->cdm);
+ 		if (ret < 0)
+ 			goto error_pm_domain;
+ 
++		ret = vfe->res->hw_ops->pm_domain_on(vfe);
++		if (ret < 0)
++			goto error_cdm_put;
++
+ 		ret = pm_runtime_resume_and_get(vfe->camss->dev);
+ 		if (ret < 0)
+ 			goto error_domain_off;
+@@ -1144,6 +1149,9 @@ int vfe_get(struct vfe_device *vfe)
+ error_domain_off:
+ 	vfe->res->hw_ops->pm_domain_off(vfe);
+ 
++error_cdm_put:
++	camss_cdm_pm_put(vfe->camss->cdm);
++
+ error_pm_domain:
+ 	mutex_unlock(&vfe->power_lock);
+ 
+@@ -1169,6 +1177,7 @@ void vfe_put(struct vfe_device *vfe)
+ 		camss_disable_clocks(vfe->nclocks, vfe->clock);
+ 		pm_runtime_put_sync(vfe->camss->dev);
+ 		vfe->res->hw_ops->pm_domain_off(vfe);
++		camss_cdm_pm_put(vfe->camss->cdm);
+ 	}
+ 
+ 	vfe->power_count--;
