@@ -1186,6 +1186,11 @@ static const struct venus_resources sm7250_res = {
 	.vcodec_num = 1,
 	.max_load = 3916800,
 	.hfi_version = HFI_VERSION_6XX,
+	/*
+	 * MPEG-2 output has every other row misplaced unless the width is a
+	 * multiple of 256, and 512x288 gives no frames at all.
+	 */
+	.dec_codec_blacklist = HFI_VIDEO_CODEC_MPEG2,
 	.vpu_version = VPU_VERSION_IRIS1,
 	.num_vpp_pipes = 2,
 	.vmem_id = VIDC_RESOURCE_NONE,
@@ -1198,7 +1203,10 @@ static const struct venus_resources sm7250_res = {
 	.cp_nonpixel_size = 0x24800000,
 	.fwname = "qcom/vpu-1.0/venus.mbn",
 	.dec_nodename = "video-decoder",
-	.enc_nodename = "video-encoder",
+	/*
+	 * No encoder yet: the firmware takes the session's buffers, then
+	 * stops answering, and was seen writing after the host freed them.
+	 */
 };
 
 static const struct freq_tbl sc7280_freq_table[] = {
